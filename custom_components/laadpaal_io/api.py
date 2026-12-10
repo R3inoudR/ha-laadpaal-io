@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 import logging
 import math
+import random
 from typing import Any, TypedDict, cast
 from warnings import deprecated
 
@@ -16,6 +18,27 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .const import POLL_RADIUS_METERS
 
 _LOGGER = logging.getLogger(__name__)
+
+DOTNL_REQUEST_ATTEMPTS = 2
+DOTNL_RETRY_DELAY_SECONDS = (2.0, 6.0)
+
+
+def describe_client_error(err: BaseException) -> str:
+    """Return a short, log-friendly description of an aiohttp error."""
+    status = getattr(err, "status", None)
+    if isinstance(status, int):
+        message = getattr(err, "message", "") or ""
+        return f"HTTP {status} {message}".strip()
+    detail = str(err)
+    name = type(err).__name__
+    return f"{name}: {detail}" if detail else name
+
+
+def is_retryable_status(status: int | None) -> bool:
+    """Return whether a failed request is worth retrying."""
+    if status is None:
+        return True
+    return status == 429 or status >= 500
 
 
 class DotNlAvailabilityDict(TypedDict, total=False):
@@ -260,22 +283,19 @@ class DotNlApi:
         """Fetch raw GeoJSON features from DOT-NL within a bounding box."""
         bbox = build_bbox(latitude, longitude, radius)
 
-        try:
-            async with self._session.get(
-                f"{self._base_url}/features",
-                params={"bbox": bbox},
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                resp.raise_for_status()
-                data = await resp.json()
-        except TimeoutError as err:
-            raise ConnectionError(
-                "Timeout fetching data from DOT-NL GeoJSON API"
-            ) from err
-        except aiohttp.ClientError as err:
-            raise ConnectionError(
-                "Error fetching data from DOT-NL GeoJSON API"
-            ) from err
+        for attempt in range(1, DOTNL_REQUEST_ATTEMPTS + 1):
+            try:
+                data = await self._async_request_features(bbox)
+                break
+            except ConnectionError as err:
+                status = getattr(err.__cause__, "status", None)
+                if attempt >= DOTNL_REQUEST_ATTEMPTS or not is_retryable_status(status):
+                    raise
+                delay = random.uniform(*DOTNL_RETRY_DELAY_SECONDS)
+                _LOGGER.warning(
+                    "DOT-NL request failed (%s), retrying in %.1fs", err, delay
+                )
+                await asyncio.sleep(delay)
 
         if not isinstance(data, Mapping):
             return []
@@ -285,6 +305,26 @@ class DotNlApi:
             return []
 
         return raw_features
+
+    async def _async_request_features(self, bbox: str) -> Any:
+        """Do a single DOT-NL features request."""
+        try:
+            async with self._session.get(
+                f"{self._base_url}/features",
+                params={"bbox": bbox},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                resp.raise_for_status()
+                return await resp.json()
+        except TimeoutError as err:
+            raise ConnectionError(
+                "Timeout fetching data from DOT-NL GeoJSON API"
+            ) from err
+        except aiohttp.ClientError as err:
+            raise ConnectionError(
+                "Error fetching data from DOT-NL GeoJSON API "
+                f"({describe_client_error(err)})"
+            ) from err
 
     async def async_get_locations_in_radius(
         self, latitude: float, longitude: float, radius: float

@@ -24,6 +24,9 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = 300
+# Consecutive failed polls during which the last known data is kept, so a
+# single hiccup of the DOT-NL API does not make every sensor unavailable.
+MAX_STALE_UPDATES = 2
 
 
 class LaadpaalCoordinator(DataUpdateCoordinator[DotNlFeature]):
@@ -48,6 +51,7 @@ class LaadpaalCoordinator(DataUpdateCoordinator[DotNlFeature]):
         self.address = config_entry.data.get(CONF_ADDRESS, config_entry.title)
         self.cpo_id = config_entry.data.get(CONF_CPO_ID)
         self.manufacturer = config_entry.data.get(CONF_MANUFACTURER)
+        self._failed_updates = 0
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -72,11 +76,29 @@ class LaadpaalCoordinator(DataUpdateCoordinator[DotNlFeature]):
                 radius=POLL_RADIUS_METERS,
             )
         except ConnectionError as err:
-            raise UpdateFailed(f"Error communicating with DOT-NL API: {err}") from err
+            return self._handle_failure(
+                f"Error communicating with DOT-NL API: {err}", err
+            )
 
         if feature is None:
-            raise UpdateFailed(
+            return self._handle_failure(
                 f"Charging station {self.feature_id} was not found in DOT-NL response"
             )
 
+        self._failed_updates = 0
         return feature
+
+    def _handle_failure(
+        self, message: str, err: Exception | None = None
+    ) -> DotNlFeature:
+        """Keep the last data for a few failed polls, then mark unavailable."""
+        self._failed_updates += 1
+        if self.data is not None and self._failed_updates <= MAX_STALE_UPDATES:
+            _LOGGER.warning(
+                "%s; keeping last known data (failed poll %s of %s)",
+                message,
+                self._failed_updates,
+                MAX_STALE_UPDATES,
+            )
+            return self.data
+        raise UpdateFailed(message) from err

@@ -167,3 +167,87 @@ class TestApiHelpers(unittest.TestCase):
         self.assertIsNone(self.api.parse_dotnl_feature(base))
         self.assertIsNone(self.api.parse_dotnl_feature("not-a-mapping"))
         self.assertIsNone(self.api.parse_dotnl_feature({"id": "  "}))
+
+
+class TestDotNlRetry(unittest.TestCase):
+    """Tests for DOT-NL error descriptions and the single retry."""
+
+    api: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Import the API module once with stubbed HA dependencies."""
+        cls.api = _load_api_module()
+
+    def test_describe_client_error(self) -> None:
+        """HTTP errors show status and reason, other errors their type."""
+        http_err = Exception()
+        http_err.status = 503  # type: ignore[attr-defined]
+        http_err.message = "Service Unavailable"  # type: ignore[attr-defined]
+        self.assertEqual(
+            self.api.describe_client_error(http_err), "HTTP 503 Service Unavailable"
+        )
+        self.assertEqual(
+            self.api.describe_client_error(OSError("reset")), "OSError: reset"
+        )
+
+    def test_is_retryable_status(self) -> None:
+        """Connection errors, 429 and 5xx are retried, other 4xx are not."""
+        self.assertTrue(self.api.is_retryable_status(None))
+        self.assertTrue(self.api.is_retryable_status(429))
+        self.assertTrue(self.api.is_retryable_status(502))
+        self.assertFalse(self.api.is_retryable_status(404))
+
+    def _client(self, outcomes: list[Any]) -> Any:
+        client = self.api.DotNlApi.__new__(self.api.DotNlApi)
+        calls: list[str] = []
+
+        async def _request(bbox: str) -> Any:
+            calls.append(bbox)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        client._async_request_features = _request  # type: ignore[method-assign]
+        client.calls = calls
+        return client
+
+    def _run(self, coro: Any) -> Any:
+        import asyncio
+
+        orig_sleep = asyncio.sleep
+
+        async def _no_sleep(_delay: float) -> None:
+            return None
+
+        asyncio.sleep = _no_sleep  # type: ignore[assignment]
+        try:
+            return asyncio.run(coro)
+        finally:
+            asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+    def test_retry_once_then_succeed(self) -> None:
+        """A failed request is retried once and the second result is used."""
+        client = self._client([ConnectionError("boom"), {"features": [1]}])
+        result = self._run(client._async_get_raw_dotnl_features(52.0, 4.0, 10.0))
+        self.assertEqual(result, [1])
+        self.assertEqual(len(client.calls), 2)
+
+    def test_retry_gives_up_after_two_attempts(self) -> None:
+        """Two failures in a row raise the last error."""
+        client = self._client([ConnectionError("a"), ConnectionError("b")])
+        with self.assertRaises(ConnectionError):
+            self._run(client._async_get_raw_dotnl_features(52.0, 4.0, 10.0))
+        self.assertEqual(len(client.calls), 2)
+
+    def test_no_retry_on_client_error_status(self) -> None:
+        """A 4xx other than 429 is not retried."""
+        cause = Exception()
+        cause.status = 400  # type: ignore[attr-defined]
+        err = ConnectionError("bad request")
+        err.__cause__ = cause
+        client = self._client([err])
+        with self.assertRaises(ConnectionError):
+            self._run(client._async_get_raw_dotnl_features(52.0, 4.0, 10.0))
+        self.assertEqual(len(client.calls), 1)
